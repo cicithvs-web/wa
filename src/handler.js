@@ -19,6 +19,37 @@ const { getPrefix } = require('./prefix');
 const { handleAiMessage } = require('./ai');
 
 // ============================================================
+// DEDUP PESAN (anti bales dobel pas reconnect / gangguan server)
+// ============================================================
+// Kalau koneksi drop lalu handshake ulang, WhatsApp/Baileys bisa
+// kirim ulang pesan yang sama via messages.upsert (msg.key.id sama).
+// Tanpa dedup, auto-reply/command/AI akan dieksekusi ulang berkali-kali.
+const PROCESSED_MSG_TTL_MS = 10 * 60 * 1000;
+const processedMsgs = new Map(); // "jid|id|fromMe" -> firstSeenAt
+
+function isDuplicateMessage(msg) {
+  const jid = msg.key?.remoteJid || '';
+  const id  = msg.key?.id || '';
+  if (!id) return false; // gak ada id, gak bisa didedup
+
+  const key = `${jid}|${id}|${msg.key?.fromMe ? 1 : 0}`;
+  const now = Date.now();
+
+  const seenAt = processedMsgs.get(key);
+  if (seenAt && (now - seenAt) < PROCESSED_MSG_TTL_MS) return true;
+
+  // Buang kadaluarsa biar map gak bengkak
+  if (processedMsgs.size > 2000) {
+    for (const [k, ts] of processedMsgs) {
+      if ((now - ts) >= PROCESSED_MSG_TTL_MS) processedMsgs.delete(k);
+    }
+  }
+
+  processedMsgs.set(key, now);
+  return false;
+}
+
+// ============================================================
 // MESSAGES.UPSERT
 // ============================================================
 async function handleUpsert(sock, { messages, type }) {
@@ -32,6 +63,12 @@ async function handleUpsert(sock, { messages, type }) {
 
       if (isJidBroadcast(jid)) continue;
       if (jid === 'status@broadcast') continue;
+
+      // Pesan yang sama (id sama) dobel kirim pas reconnect → skip
+      if (type !== 'append' && isDuplicateMessage(msg)) {
+        log.dim(`⏭️ Duplikat pesan dari ${jid}, skip`);
+        continue;
+      }
 
       // Hitung umur pesan — pesan lama (tertunda saat bot idle) gak perlu diproses
       const msgTimestamp = (msg.messageTimestamp?.low ?? msg.messageTimestamp) || 0;
