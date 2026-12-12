@@ -1,10 +1,8 @@
-'use strict';
-
-const fs = require('fs');
-const { log } = require('./config');
+import fs from 'node:fs';
+import { log } from './config.js';
 
 const DL_STATE_FILE = './dl_state.json';
-const dlOffStates = new Map();
+export const dlOffStates = new Map();
 
 function loadDlOffStates() {
   try {
@@ -18,17 +16,15 @@ function loadDlOffStates() {
   } catch (_) {}
 }
 
-function saveDlOffStates() {
+export function saveDlOffStates() {
   try {
     const data = Object.fromEntries(dlOffStates);
     fs.writeFileSync(DL_STATE_FILE, JSON.stringify(data, null, 2));
   } catch (_) {}
 }
 
-function isAutoDownloadEnabled(jid) {
+export function isAutoDownloadEnabled(jid) {
   return dlOffStates.get(jid) !== true;
 }
 
 loadDlOffStates();
-
-module.exports = { dlOffStates, saveDlOffStates, isAutoDownloadEnabled };

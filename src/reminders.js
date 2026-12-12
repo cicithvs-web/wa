@@ -1,21 +1,19 @@
-'use strict';
-
-const fs     = require('fs');
-const path   = require('path');
-const crypto = require('crypto');
-const { downloadMediaMessage } = require('@whiskeysockets/baileys');
-const { log, logger } = require('./config');
-const { safeSend } = require('./helpers');
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { downloadMediaMessage } from '@whiskeysockets/baileys';
+import { log, logger } from './config.js';
+import { safeSend } from './helpers.js';
 
 const REMIND_STATE_FILE = './reminders.json';
 const REMIND_MEDIA_DIR  = './reminder_media';
 if (!fs.existsSync(REMIND_MEDIA_DIR)) fs.mkdirSync(REMIND_MEDIA_DIR, { recursive: true });
 
-const reminders = new Map(); // id -> { id, jid, content, dueAt, intervalMs, createdAt, timer }
+export const reminders = new Map(); // id -> { id, jid, content, dueAt, intervalMs, createdAt, timer }
 let reminderIdCounter = 1;
 let botSock = null;
 
-function setBotSock(sock) { botSock = sock; }
+export function setBotSock(sock) { botSock = sock; }
 
 function loadReminders() {
   try {
@@ -37,9 +35,7 @@ function persistReminders() {
   } catch (_) {}
 }
 
-// Ambil konten pesan yang di-reply (foto/video/audio/sticker/teks) dan
-// simpan buffer media ke disk sekarang juga (link media WA bisa basi).
-async function captureQuotedContent(sock, jid, quotedId, quotedMsg, ctxInfo) {
+export async function captureQuotedContent(sock, jid, quotedId, quotedMsg, ctxInfo) {
   const fakeMsg = {
     key: { remoteJid: jid, fromMe: false, id: quotedId, participant: ctxInfo?.participant || jid },
     message: quotedMsg,
@@ -83,7 +79,7 @@ async function sendReminderContent(sock, jid, content) {
 
   const filePath = path.join(REMIND_MEDIA_DIR, content.mediaFile);
   if (!fs.existsSync(filePath)) {
-    await safeSend(sock, jid, { text: '⚠️ File media reminder sudah tidak ada.' });
+    await safeSend(sock, jid, { text: 'File media reminder sudah tidak tersedia.' });
     return;
   }
   const buffer  = fs.readFileSync(filePath);
@@ -98,19 +94,14 @@ async function sendReminderContent(sock, jid, content) {
   } else if (content.type === 'sticker') {
     await safeSend(sock, jid, { sticker: buffer });
   }
-  // Catatan: file media SENGAJA tidak dihapus di sini karena reminder ini
-  // berulang terus tiap `intervalMs` sampai di-.delremind.
 }
 
-// Reminder ini bersifat recurring: begitu waktunya tiba, konten dikirim,
-// lalu dijadwalkan ulang otomatis tiap `r.intervalMs` sampai di-.delremind.
-function scheduleReminder(r) {
+export function scheduleReminder(r) {
   const delay = r.dueAt - Date.now();
   const fire = async () => {
-    if (!reminders.has(r.id)) return; // udah dibatalkan sebelum sempat jalan
+    if (!reminders.has(r.id)) return;
 
     if (!botSock) {
-      // Belum konek, coba lagi sebentar
       r.timer = setTimeout(fire, 5000);
       return;
     }
@@ -121,7 +112,7 @@ function scheduleReminder(r) {
       log.err(`Gagal kirim reminder #${r.id}: ${e.message}`);
     }
 
-    if (!reminders.has(r.id)) return; // dibatalkan pas lagi ngirim
+    if (!reminders.has(r.id)) return;
 
     r.dueAt = Date.now() + r.intervalMs;
     persistReminders();
@@ -129,14 +120,13 @@ function scheduleReminder(r) {
   };
 
   if (delay <= 0) {
-    // Udah lewat waktu (misal bot sempat mati), langsung kirim lalu lanjut siklusnya
     fire();
   } else {
     r.timer = setTimeout(fire, delay);
   }
 }
 
-function addReminder(jid, content, intervalMs) {
+export function addReminder(jid, content, intervalMs) {
   const id = reminderIdCounter++;
   const dueAt = Date.now() + intervalMs;
   const r = { id, jid, content, dueAt, intervalMs, createdAt: Date.now(), timer: null };
@@ -146,7 +136,7 @@ function addReminder(jid, content, intervalMs) {
   return r;
 }
 
-function cancelReminder(id, jid) {
+export function cancelReminder(id, jid) {
   const r = reminders.get(id);
   if (!r || r.jid !== jid) return false;
   if (r.timer) clearTimeout(r.timer);
@@ -158,19 +148,14 @@ function cancelReminder(id, jid) {
   return true;
 }
 
-function listReminders(jid) {
+export function listReminders(jid) {
   return Array.from(reminders.values())
     .filter((r) => r.jid === jid)
     .sort((a, b) => a.dueAt - b.dueAt);
 }
 
-function formatDueAt(ts) {
+export function formatDueAt(ts) {
   return new Date(ts).toLocaleString('id-ID', { dateStyle: 'medium', timeStyle: 'short' });
 }
 
 loadReminders();
-
-module.exports = {
-  reminders, setBotSock, scheduleReminder,
-  captureQuotedContent, addReminder, cancelReminder, listReminders, formatDueAt,
-};

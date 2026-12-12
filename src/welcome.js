@@ -1,22 +1,23 @@
-'use strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { log } from './config.js';
+import { sendWelcomeCard } from './ui.js';
 
-const fs   = require('fs');
-const path = require('path');
-const { log } = require('./config');
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 const WELCOME_FILE = path.join(__dirname, '..', 'welcome_state.json');
 
-// { [jid]: { enabled: bool, welcomeMsg: string, byeMsg: string } }
 let welcomeStates = {};
 
-// Load dari file
 try {
   if (fs.existsSync(WELCOME_FILE)) {
     welcomeStates = JSON.parse(fs.readFileSync(WELCOME_FILE, 'utf8'));
   }
 } catch (_) {}
 
-function saveWelcomeStates() {
+export function saveWelcomeStates() {
   try {
     fs.writeFileSync(WELCOME_FILE, JSON.stringify(welcomeStates, null, 2), 'utf8');
   } catch (e) {
@@ -24,10 +25,10 @@ function saveWelcomeStates() {
   }
 }
 
-const DEFAULT_WELCOME = 'Halo {name} 👋\nSelamat datang di *{group}*!\nKamu member ke-{count} 🎉';
-const DEFAULT_BYE     = 'Sampai jumpa {name} 👋\nTelah meninggalkan *{group}*';
+export const DEFAULT_WELCOME = 'Halo {name}, selamat datang di *{group}*.\nAnda adalah member ke-{count}.';
+export const DEFAULT_BYE     = 'Sampai jumpa {name}, telah meninggalkan *{group}*.';
 
-function getWelcomeState(jid) {
+export function getWelcomeState(jid) {
   return welcomeStates[jid] || null;
 }
 
@@ -42,27 +43,21 @@ function ensureState(jid) {
   return welcomeStates[jid];
 }
 
-function setWelcomeEnabled(jid, enabled) {
+export function setWelcomeEnabled(jid, enabled) {
   ensureState(jid).enabled = enabled;
   saveWelcomeStates();
 }
 
-function setWelcomeMsg(jid, msg) {
+export function setWelcomeMsg(jid, msg) {
   ensureState(jid).welcomeMsg = msg;
   saveWelcomeStates();
 }
 
-function setByeMsg(jid, msg) {
+export function setByeMsg(jid, msg) {
   ensureState(jid).byeMsg = msg;
   saveWelcomeStates();
 }
 
-/**
- * Format template welcome/bye dengan placeholder:
- *   {name}  — nama/nomor member (dengan @)
- *   {group} — nama grup
- *   {count} — jumlah member sekarang
- */
 function formatWelcomeMsg(template, { name, group, count }) {
   return template
     .replace(/{name}/gi, name)
@@ -70,17 +65,13 @@ function formatWelcomeMsg(template, { name, group, count }) {
     .replace(/{count}/gi, String(count));
 }
 
-/**
- * Listener untuk event Baileys group-participants.update
- */
-async function handleGroupParticipantsUpdate(sock, { id, participants, action }) {
+export async function handleGroupParticipantsUpdate(sock, { id, participants, action }) {
   try {
     if (action !== 'add' && action !== 'remove') return;
 
     const state = getWelcomeState(id);
     if (!state || !state.enabled) return;
 
-    // Ambil metadata grup (nama grup, jumlah member)
     let groupName = 'Grup';
     let memberCount = 0;
     try {
@@ -95,8 +86,13 @@ async function handleGroupParticipantsUpdate(sock, { id, participants, action })
       ? (state.welcomeMsg || DEFAULT_WELCOME)
       : (state.byeMsg || DEFAULT_BYE);
 
-    for (const participant of participants) {
-      // Abaikan jika yang join/leave adalah bot sendiri
+    for (const rawParticipant of participants) {
+      // Di Baileys v7, participant bisa berupa string JID atau objek { id }
+      const participant = typeof rawParticipant === 'string'
+        ? rawParticipant
+        : rawParticipant?.id || '';
+      if (!participant) continue;
+
       const botId = sock.user?.id ? sock.user.id.split(':')[0] + '@s.whatsapp.net' : '';
       if (participant === botId || participant === sock.user?.id) continue;
 
@@ -109,25 +105,18 @@ async function handleGroupParticipantsUpdate(sock, { id, participants, action })
         count: memberCount,
       });
 
-      await sock.sendMessage(id, {
+      await sendWelcomeCard(sock, id, {
         text,
         mentions: [participant],
+        title: action === 'add' ? 'Selamat Datang' : 'Sampai Jumpa',
+        subtitle: `${groupName} · ${memberCount} member`,
+        participantJid: participant,
+        groupJid: id,
       });
+
       log.info(`[WELCOME] ${action === 'add' ? 'Welcome' : 'Goodbye'} dikirim untuk ${participantNumber} di ${groupName}`);
     }
   } catch (err) {
     log.err(`handleGroupParticipantsUpdate error: ${err.message}`);
   }
 }
-
-module.exports = {
-  getWelcomeState,
-  setWelcomeEnabled,
-  setWelcomeMsg,
-  setByeMsg,
-  formatWelcomeMsg,
-  saveWelcomeStates,
-  handleGroupParticipantsUpdate,
-  DEFAULT_WELCOME,
-  DEFAULT_BYE,
-};

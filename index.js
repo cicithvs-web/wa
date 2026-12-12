@@ -1,26 +1,28 @@
-'use strict';
-
-const {
-  default: makeWASocket,
+import makeWASocket, {
+  Browsers,
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
-} = require('@whiskeysockets/baileys');
+  decodeMessageNode,
+  getBinaryNodeChild,
+} from '@whiskeysockets/baileys';
 
-const qrcode  = require('qrcode-terminal');
-const express = require('express');
-const QRCode  = require('qrcode'); // beda sama qrcode-terminal, ini buat generate PNG
-const chalk  = require('chalk');
-const { CONFIG, log, logger } = require('./src/config');
-const { handleUpsert } = require('./src/handler');
-const { reminders, setBotSock, scheduleReminder } = require('./src/reminders');
-const { handleGroupParticipantsUpdate } = require('./src/welcome');
+import qrcode from 'qrcode-terminal';
+import express from 'express';
+import QRCode from 'qrcode'; // beda sama qrcode-terminal, ini buat generate PNG
+import chalk from 'chalk';
+import { CONFIG, log, logger } from './src/config.js';
+import { handleAntiDeleteUpdates } from './src/antidelete.js';
+import { handleUpsert, flushProcessedMsgs } from './src/handler.js';
+import { getCachedMessage } from './src/helpers.js';
+import { reminders, setBotSock, scheduleReminder } from './src/reminders.js';
+import { handleGroupParticipantsUpdate } from './src/welcome.js';
 
 // ============================================================
 // WEB SERVER (liat QR dari browser: /qr)
 // ============================================================
-let lastQR = null; // di-set di listener connection.update pas ada QR baru, di-clear pas connect
+let lastQR = null;
 
 const app = express();
 
@@ -40,22 +42,50 @@ app.listen(CONFIG.WEB_PORT, () => {
 });
 
 // ============================================================
-// MAIN BOT
+// MAIN BOT (dengan cleanup socket lama agar tidak double listener)
 // ============================================================
 let reconnectCount = 0;
 let isConnecting = false;
+let activeSock = null;
+let reconnectTimer = null;
+
+function cleanupSocket(sock) {
+  if (!sock) return;
+  try { sock.ev.removeAllListeners(); } catch (_) {}
+  try { sock.ws?.close(); } catch (_) {}
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer) return; // cegah timer reconnect dobel
+  if (reconnectCount >= CONFIG.MAX_RECONNECT) {
+    log.err('Reconnect limit reached.');
+    process.exit(1);
+  }
+  reconnectCount++;
+  log.warn(`Reconnect ${reconnectCount}/${CONFIG.MAX_RECONNECT}...`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    startBot();
+  }, CONFIG.RECONNECT_DELAY_MS);
+}
 
 async function startBot() {
   if (isConnecting) return;
   isConnecting = true;
 
   try {
+    // Pastikan socket lama benar-benar bersih sebelum buat koneksi baru
+    if (activeSock) {
+      cleanupSocket(activeSock);
+      activeSock = null;
+    }
+
     console.log(chalk.cyan(`
-╔═══════════════════════════════════════════════════════════╗
-║   📸  WhatsApp Bot - View Once + Sticker + Downloader     ║
-║   Version : ${CONFIG.VERSION}                                       ║
-║   ✨ .sticker | .toimage | .tovideo | .tag | .dl         ║
-╚═══════════════════════════════════════════════════════════╝
+╔═════════════════════════════════════════════════════════════╗
+║   📸  WhatsApp Bot — Baileys v7 ESM + Interactive & AI UI  ║
+║   Version : ${CONFIG.VERSION}                                         ║
+║   ✨ Album | Dropdown Menu | Toggle Buttons | AI Rich UI   ║
+╚═════════════════════════════════════════════════════════════╝
 `));
 
     const { version } = await fetchLatestBaileysVersion();
@@ -68,19 +98,81 @@ async function startBot() {
         keys: makeCacheableSignalKeyStore(state.keys, logger),
       },
       logger,
-      browser: ['Ubuntu', 'Chrome', '20.0.04'],
+      // Default Ubuntu/Chrome agar login QR & Pairing Code selalu stabil.
+      // Opsional: set WA_BROWSER=android di env jika ingin uji coba mode companion Android.
+      browser: process.env.WA_BROWSER === 'android'
+        ? Browsers.android('13')
+        : ['Ubuntu', 'Chrome', '22.04'],
       syncFullHistory: false,
       markOnlineOnConnect: false,
-      printQRInTerminal: true,
+      emitOwnEvents: false,              // cegah pesan buatan bot sendiri di-emit ulang sebagai 'append'
       generateHighQualityLinkPreview: false,
-      keepAliveIntervalMs: 25_000,       // Ping WA server tiap 25 detik biar koneksi gak mati
-      retryRequestDelayMs: 2_000,        // Retry lebih cepat kalau ada request gagal
-      getMessage: async () => ({ conversation: '' }),
+      keepAliveIntervalMs: 25_000,
+      retryRequestDelayMs: 2_000,
+      getMessage: async (key) => getCachedMessage(key),
     });
 
+    activeSock = sock;
+
+    // ──────────────────────────────────────────────────────────────────
+    // FIX VIEW ONCE DI BAILEYS v7 (Restorasi perilaku Baileys v6)
+    // ──────────────────────────────────────────────────────────────────
+    // Di Baileys v7 (7.0.0-rc14), messages-recv.js mengecualikan
+    // unavailableType === 'view_once_unavailable_fanout' dari requestPlaceholderResend,
+    // sehingga pesan View Once masuk di-drop diam-diam (berbeda dengan Baileys v6).
+    // Listener ini menangkap node tersebut dan meminta HP utama mengirim ulang
+    // isi View Once via PDO (sama persis seperti yang dilakukan Baileys v6).
+    sock.ws.on('CB:message', async (node) => {
+      if (activeSock !== sock) return;
+      try {
+        const encNode = getBinaryNodeChild(node, 'enc');
+        const unavailableNode = getBinaryNodeChild(node, 'unavailable');
+        if (!encNode && unavailableNode?.attrs?.type === 'view_once_unavailable_fanout') {
+          const meId = state.creds.me?.id;
+          const meLid = state.creds.me?.lid || '';
+          if (!meId || typeof sock.requestPlaceholderResend !== 'function') return;
+
+          const { fullMessage: msg } = decodeMessageNode(node, meId, meLid);
+          const cleanKey = {
+            remoteJid: msg.key.remoteJid,
+            fromMe: msg.key.fromMe,
+            id: msg.key.id,
+            participant: msg.key.participant,
+          };
+          const msgData = {
+            key: msg.key,
+            messageTimestamp: msg.messageTimestamp,
+            pushName: msg.pushName,
+            participant: msg.participant,
+            verifiedBizName: msg.verifiedBizName,
+          };
+          log.info(`View Once masuk (${cleanKey.id}), meminta data media dari HP utama...`);
+          await sock.requestPlaceholderResend(cleanKey, msgData);
+        }
+      } catch (err) {
+        log.warn(`VO placeholder resend hook error: ${err.message}`);
+      }
+    });
+
+    let pairingRequested = false;
+    const pairingPhone = (process.env.PAIRING_PHONE || '').replace(/[^0-9]/g, '');
+
     sock.ev.on('connection.update', async (update) => {
-      const { connection, lastDisconnect, qr, isOnline, receivedPendingNotifications } = update;
-      if (qr) {
+      // Abaikan event dari socket lama yang sudah digantikan
+      if (activeSock !== sock) return;
+
+      const { connection, lastDisconnect, qr, receivedPendingNotifications } = update;
+      if (qr && pairingPhone && !state.creds.registered && !pairingRequested) {
+        pairingRequested = true;
+        try {
+          const code = await sock.requestPairingCode(pairingPhone);
+          const formatted = code?.match(/.{1,4}/g)?.join('-') || code;
+          log.ok(`🔑 PAIRING CODE untuk +${pairingPhone}: ${formatted}`);
+        } catch (e) {
+          pairingRequested = false;
+          log.err(`Gagal request pairing code: ${e.message}`);
+        }
+      } else if (qr) {
         lastQR = qr;
         qrcode.generate(qr, { small: true });
         log.info(`Scan QR di atas (atau buka http://localhost:${CONFIG.WEB_PORT}/qr).`);
@@ -89,13 +181,13 @@ async function startBot() {
         log.info('🔄 Menghubungkan ke WhatsApp...');
       }
       if (connection === 'open') {
-        reconnectCount = 0; isConnecting = false;
-        lastQR = null; // udah connect, QR lama gak valid lagi
+        reconnectCount = 0;
+        isConnecting = false;
+        lastQR = null;
         setBotSock(sock);
-        log.ok(`✅ Bot connected!`);
+        log.ok('✅ Bot connected! (Baileys v7 ESM)');
         log.info('📥 Menunggu pesan...');
 
-        // Jadwalkan ulang reminder yang belum punya timer aktif (mis. abis restart)
         for (const r of reminders.values()) {
           if (!r.timer) scheduleReminder(r);
         }
@@ -105,43 +197,48 @@ async function startBot() {
       }
       if (connection === 'close') {
         isConnecting = false;
+        cleanupSocket(sock);
+        if (activeSock === sock) activeSock = null;
+
         const code = lastDisconnect?.error?.output?.statusCode;
         if (code === DisconnectReason.loggedOut) {
           log.err('Logged out. Hapus auth_info dan restart.');
           return;
         }
-        if (reconnectCount >= CONFIG.MAX_RECONNECT) {
-          log.err(`Reconnect limit reached.`);
-          process.exit(1);
-        }
-        reconnectCount++;
-        log.warn(`Reconnect ${reconnectCount}/${CONFIG.MAX_RECONNECT}...`);
-        setTimeout(startBot, CONFIG.RECONNECT_DELAY_MS);
+        scheduleReconnect();
       }
     });
 
     sock.ev.on('creds.update', saveCreds);
+
     sock.ev.on('messages.upsert', (payload) => {
-      handleUpsert(sock, payload).catch(err => {
+      if (activeSock !== sock) return;
+      log.dim(`[UPSERT] type=${payload.type} count=${payload.messages?.length || 0}`);
+      handleUpsert(sock, payload).catch((err) => {
         log.err(`messages.upsert error: ${err.message}`);
       });
     });
 
+    sock.ev.on('messages.update', (updates) => {
+      if (activeSock !== sock) return;
+      handleAntiDeleteUpdates(sock, updates).catch((e) => log.err(`antidelete: ${e.message}`));
+      for (const u of updates) {
+        log.dim(`[MSG_UPDATE] jid=${u.key?.remoteJid} id=${u.key?.id} update=${JSON.stringify(u.update)}`);
+      }
+    });
+
     sock.ev.on('group-participants.update', (update) => {
-      handleGroupParticipantsUpdate(sock, update).catch(err => {
+      if (activeSock !== sock) return;
+      handleGroupParticipantsUpdate(sock, update).catch((err) => {
         log.err(`group-participants.update error: ${err.message}`);
       });
     });
 
     return sock;
-
   } catch (err) {
     isConnecting = false;
     log.err(`startBot error: ${err.message}`);
-    if (reconnectCount < CONFIG.MAX_RECONNECT) {
-      reconnectCount++;
-      setTimeout(startBot, CONFIG.RECONNECT_DELAY_MS);
-    } else { process.exit(1); }
+    scheduleReconnect();
   }
 }
 
@@ -149,12 +246,22 @@ async function startBot() {
 // GUARD
 // ============================================================
 process.on('unhandledRejection', (reason) => {
-  log.err(`unhandledRejection: ${reason.message || reason}`);
+  log.err(`unhandledRejection: ${reason?.message || reason}`);
 });
 process.on('uncaughtException', (err) => {
   log.err(`uncaughtException: ${err.message}`);
 });
-process.on('SIGINT', () => { log.warn('SIGINT. Shutting down...'); process.exit(0); });
-process.on('SIGTERM', () => { log.warn('SIGTERM. Shutting down...'); process.exit(0); });
+process.on('SIGINT', () => {
+  log.warn('SIGINT. Shutting down...');
+  flushProcessedMsgs();
+  cleanupSocket(activeSock);
+  process.exit(0);
+});
+process.on('SIGTERM', () => {
+  log.warn('SIGTERM. Shutting down...');
+  flushProcessedMsgs();
+  cleanupSocket(activeSock);
+  process.exit(0);
+});
 
 startBot();

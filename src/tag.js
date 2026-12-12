@@ -1,10 +1,8 @@
-'use strict';
-
-const fs = require('fs');
-const { log } = require('./config');
+import fs from 'node:fs';
+import { log } from './config.js';
 
 const TAG_STATE_FILE = './tag_state.json';
-const tagStates = new Map();
+export const tagStates = new Map();
 
 function loadTagStates() {
   try {
@@ -18,7 +16,7 @@ function loadTagStates() {
   } catch (_) {}
 }
 
-function saveTagStates() {
+export function saveTagStates() {
   try {
     const data = Object.fromEntries(tagStates);
     fs.writeFileSync(TAG_STATE_FILE, JSON.stringify(data, null, 2));
@@ -26,5 +24,3 @@ function saveTagStates() {
 }
 
 loadTagStates();
-
-module.exports = { tagStates, saveTagStates };

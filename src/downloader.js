@@ -1,13 +1,12 @@
-'use strict';
-
-const fs   = require('fs');
-const path = require('path');
-const https = require('https');
-const http  = require('http');
-const axios = require('axios');
-const { execFile } = require('child_process');
-const { CONFIG, YTDLP_BIN, COOKIES_DIR, COOKIES_MAP, DL_UA, log, stats } = require('./config');
-const { safeSend } = require('./helpers');
+import fs from 'node:fs';
+import path from 'node:path';
+import https from 'node:https';
+import http from 'node:http';
+import axios from 'axios';
+import { execFile } from 'node:child_process';
+import { CONFIG, YTDLP_BIN, COOKIES_DIR, COOKIES_MAP, DL_UA, log, stats } from './config.js';
+import { safeSend } from './helpers.js';
+import { sendAlbum } from './ui.js';
 
 //============================================================
 // HELPERS
@@ -23,7 +22,7 @@ function getCookieFile(url) {
   return null;
 }
 
-function detectPlatform(url) {
+export function detectPlatform(url) {
   if (url.includes('tiktok.com')) return 'tiktok';
   if (url.includes('instagram.com')) return 'instagram';
   if (url.includes('twitter.com') || url.includes('x.com')) return 'twitter';
@@ -32,8 +31,6 @@ function detectPlatform(url) {
   return null;
 }
 
-// Jalankan binary yt-dlp. YouTube butuh JS runtime (Node) + EJS solver
-// buat ngatasin SABR streaming challenge.
 function runYtDlp(args) {
   return new Promise((resolve, reject) => {
     if (!fs.existsSync(YTDLP_BIN)) {
@@ -47,8 +44,6 @@ function runYtDlp(args) {
   });
 }
 
-// Ambil metadata semua entry dalam 1 postingan (carousel IG, thread X
-// dengan banyak video, dst). Maks 10 entry biar gak kebablasan.
 async function probeEntries(url, cookieFile) {
   const args = [
     url,
@@ -144,9 +139,7 @@ function downloadEntryVideo(originalUrl, index, outputTemplate, cookieFile) {
 }
 
 //============================================================
-// Kompatibilitas video WhatsApp — WA cuma jamin bisa play video
-// H.264 (video) + AAC (audio) di container mp4 dengan moov atom di
-// depan (faststart).
+// Kompatibilitas video WhatsApp (H.264 + AAC + faststart)
 //============================================================
 
 function ffprobeVideoCodec(filePath) {
@@ -214,7 +207,7 @@ async function ensureWaCompatibleVideo(inputPath) {
 }
 
 //============================================================
-// TikTok — via tikwm.com (support foto slideshow, tanpa login)
+// TikTok — via tikwm.com (slideshow dikirim sebagai Album v7!)
 //============================================================
 async function handleTiktok(sock, jid, url, quotedMsg = null) {
   const { data } = await axios.get('https://www.tikwm.com/api/', {
@@ -228,19 +221,20 @@ async function handleTiktok(sock, jid, url, quotedMsg = null) {
 
   const d = data.data;
   const author = d.author?.nickname || d.author?.unique_id || 'TikTok';
-  const caption = `🎵 ${author}\n\n${(d.title || '').slice(0, 900)}`;
+  const caption = `*${author}*\n\n${(d.title || '').slice(0, 900)}`;
 
   const images = Array.isArray(d.images) && d.images.length ? d.images : null;
 
   if (images) {
-    for (let i = 0; i < images.length; i++) {
-      await safeSend(sock, jid, {
-        image: { url: images[i] },
-        caption: i === 0 ? caption : undefined,
-        ...(quotedMsg && i === 0 ? { quoted: quotedMsg } : {}),
-      });
-      stats.inc('download');
-    }
+    const albumItems = images.map((imgUrl, i) => ({
+      image: { url: imgUrl },
+      caption: i === 0 ? caption : undefined,
+    }));
+
+    const { sentCount, usedAlbum } = await sendAlbum(sock, jid, albumItems, { quoted: quotedMsg });
+    for (let i = 0; i < sentCount; i++) stats.inc('download');
+    if (usedAlbum) log.ok(`🖼️ TikTok slideshow dikirim sebagai Album (${sentCount} foto)`);
+
     if (d.music) {
       try {
         await safeSend(sock, jid, {
@@ -265,7 +259,7 @@ async function handleTiktok(sock, jid, url, quotedMsg = null) {
 }
 
 //============================================================
-// Alur generik: dipakai buat Instagram, X/Twitter, dan Facebook.
+// Alur generik: Instagram, X/Twitter, Facebook (multi-entry -> Album v7!)
 //============================================================
 async function handleEntries(sock, jid, url, cookieFile, quotedMsg = null) {
   const tmpDir = fs.mkdtempSync(path.join(CONFIG.DOWNLOAD_TMP_DIR, 'dl-'));
@@ -275,9 +269,9 @@ async function handleEntries(sock, jid, url, cookieFile, quotedMsg = null) {
 
     const first = entries[0];
     const owner = first.uploader || first.uploader_id || first.channel || 'unknown';
-    const caption = `👤 ${owner}\n\n${(first.description || first.title || '').slice(0, 900)}`;
+    const caption = `*${owner}*\n\n${(first.description || first.title || '').slice(0, 900)}`;
 
-    let sentAny = false;
+    const mediaItems = [];
 
     for (let i = 0; i < entries.length; i++) {
       const info = entries[i];
@@ -289,13 +283,10 @@ async function handleEntries(sock, jid, url, cookieFile, quotedMsg = null) {
           if (fs.existsSync(filePath)) {
             const waFilePath = await ensureWaCompatibleVideo(filePath);
             const buf = fs.readFileSync(waFilePath);
-            await safeSend(sock, jid, {
+            mediaItems.push({
               video: buf,
-              caption: !sentAny ? caption : undefined,
-              ...(quotedMsg && !sentAny ? { quoted: quotedMsg } : {}),
+              caption: mediaItems.length === 0 ? caption : undefined,
             });
-            stats.inc('download');
-            sentAny = true;
           }
         } else {
           const best = pickBestThumbnail(info);
@@ -305,20 +296,23 @@ async function handleEntries(sock, jid, url, cookieFile, quotedMsg = null) {
           const destPath = path.join(tmpDir, `p${i}.${ext}`);
           await downloadUrlToFile(best.url, destPath);
           const buf = fs.readFileSync(destPath);
-          await safeSend(sock, jid, {
+          mediaItems.push({
             image: buf,
-            caption: !sentAny ? caption : undefined,
-            ...(quotedMsg && !sentAny ? { quoted: quotedMsg } : {}),
+            caption: mediaItems.length === 0 ? caption : undefined,
           });
-          stats.inc('download');
-          sentAny = true;
         }
       } catch (err) {
         log.warn(`Gagal ambil item ke-${i} (${kind}): ${err.message}`);
       }
     }
 
-    if (!sentAny) throw new Error('Tidak ada media yang berhasil diunduh dari postingan ini.');
+    if (!mediaItems.length) {
+      throw new Error('Tidak ada media yang berhasil diunduh dari postingan ini.');
+    }
+
+    const { sentCount, usedAlbum } = await sendAlbum(sock, jid, mediaItems, { quoted: quotedMsg });
+    for (let i = 0; i < sentCount; i++) stats.inc('download');
+    if (usedAlbum) log.ok(`🖼️ Multi-media dikirim sebagai Album (${sentCount} item)`);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -334,7 +328,6 @@ async function handleInstagram(sock, jid, url, quotedMsg = null) {
   await handleEntries(sock, jid, url, cookieFile, quotedMsg);
 }
 
-// Facebook & X/Twitter — pakai alur generik yang sama
 async function handleYtdlpVideo(sock, jid, url, quotedMsg = null) {
   const cookieFile = getCookieFile(url);
   await handleEntries(sock, jid, url, cookieFile, quotedMsg);
@@ -378,7 +371,7 @@ async function handleYoutube(sock, jid, url, quotedMsg = null) {
     }
 
     const waFilePath = await ensureWaCompatibleVideo(filePath);
-    const caption = `👤 ${info.uploader || info.channel || 'YouTube'}\n\n${(info.title || '').slice(0, 900)}`;
+    const caption = `*${info.uploader || info.channel || 'YouTube'}*\n\n${(info.title || '').slice(0, 900)}`;
     const buf = fs.readFileSync(waFilePath);
     await safeSend(sock, jid, {
       video: buf,
@@ -394,7 +387,7 @@ async function handleYoutube(sock, jid, url, quotedMsg = null) {
 //============================================================
 // Dispatcher
 //============================================================
-async function runDownloader(sock, jid, url, platform, quotedMsg) {
+export async function runDownloader(sock, jid, url, platform, quotedMsg) {
   if (platform === 'tiktok') return handleTiktok(sock, jid, url, quotedMsg);
   if (platform === 'instagram') return handleInstagram(sock, jid, url, quotedMsg);
   if (platform === 'youtube') return handleYoutube(sock, jid, url, quotedMsg);
@@ -407,7 +400,7 @@ async function runDownloader(sock, jid, url, platform, quotedMsg) {
 const recentDownloadUrls = new Map();
 const DEDUPE_WINDOW_MS = 60 * 1000;
 
-function isRecentlyProcessed(url) {
+export function isRecentlyProcessed(url) {
   const last = recentDownloadUrls.get(url);
   const now = Date.now();
   if (last && now - last < DEDUPE_WINDOW_MS) return true;
@@ -419,5 +412,3 @@ function isRecentlyProcessed(url) {
   }
   return false;
 }
-
-module.exports = { detectPlatform, runDownloader, isRecentlyProcessed };

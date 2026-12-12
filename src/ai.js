@@ -1,11 +1,16 @@
-'use strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import axios from 'axios';
+import AdmZip from 'adm-zip';
+import { PDFParse } from 'pdf-parse';
+import { downloadMediaMessage } from '@whiskeysockets/baileys';
+import { log, logger, isPrivateJid } from './config.js';
+import { safeSend } from './helpers.js';
+import { sendRichMarkdown } from './ui.js';
 
-const fs   = require('fs');
-const path = require('path');
-const axios = require('axios');
-const { downloadMediaMessage } = require('@whiskeysockets/baileys');
-const { log, logger, isPrivateJid } = require('./config');
-const { safeSend } = require('./helpers');
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 // ============================================================
 // FILES
@@ -14,15 +19,17 @@ const AI_CONFIG_FILE = path.join(__dirname, '..', 'ai_config.json');
 const AI_STATE_FILE  = path.join(__dirname, '..', 'ai_state.json');
 const AI_MEMORY_FILE = path.join(__dirname, '..', 'ai_memory.json');
 
-const MAX_MEMORY = 50;  // max pesan per chat yang disimpan
+const MAX_MEMORY = 50;
 
 // ============================================================
 // DEFAULT SYSTEM PROMPT
 // ============================================================
-const DEFAULT_SYSTEM_PROMPT =
+export const DEFAULT_SYSTEM_PROMPT =
   'Kamu adalah asisten AI yang ramah dan membantu di WhatsApp. ' +
   'Jawab dalam bahasa yang sama dengan pengguna. ' +
-  'Gunakan format WhatsApp: *bold*, _italic_, ```code```, ~strikethrough~. ' +
+  'Gunakan format WhatsApp: *bold*, _italic_, ~strikethrough~. ' +
+  'Untuk kode program gunakan fenced code block lengkap dengan nama bahasa (mis. ```js ... ```), ' +
+  'dan untuk perbandingan/daftar terstruktur boleh gunakan tabel Markdown (| Kolom 1 | Kolom 2 |) agar tampil rapi. ' +
   'Jawab dengan ringkas tapi lengkap. ' +
   'Jika ditanya tentang gambar, analisis dengan detail. ' +
 
@@ -37,7 +44,7 @@ const DEFAULT_SYSTEM_PROMPT =
 // ============================================================
 // LOAD CONFIG
 // ============================================================
-let aiConfig = {
+export const aiConfig = {
   apiKey: '',
   model: '',
   baseUrl: '',
@@ -47,11 +54,11 @@ let aiConfig = {
 try {
   if (fs.existsSync(AI_CONFIG_FILE)) {
     const data = JSON.parse(fs.readFileSync(AI_CONFIG_FILE, 'utf8'));
-    aiConfig = { ...aiConfig, ...data };
+    Object.assign(aiConfig, data);
   }
 } catch (_) {}
 
-function saveAiConfig() {
+export function saveAiConfig() {
   try {
     fs.writeFileSync(AI_CONFIG_FILE, JSON.stringify(aiConfig, null, 2), 'utf8');
   } catch (e) {
@@ -62,9 +69,6 @@ function saveAiConfig() {
 // ============================================================
 // LOAD STATE (global on/off + pengecualian per-chat)
 // ============================================================
-// Format: { global: bool, off: { [jid]: true } }
-// - global ON  → AI aktif di semua private chat, KECUALI yang ada di `off`
-// - global OFF → AI mati di semua chat (chat baru pun gak dibalas)
 let aiStates = { global: false, off: {} };
 
 try {
@@ -73,8 +77,6 @@ try {
     if (data && typeof data.global === 'boolean') {
       aiStates = { global: data.global, off: data.off || {} };
     } else if (data && typeof data === 'object') {
-      // Migrasi format lama { [jid]: true/false }:
-      // chat yang dulu di-aioff tetap off, global mulai OFF sampai .aion
       for (const [jid, val] of Object.entries(data)) {
         if (val === false) aiStates.off[jid] = true;
       }
@@ -90,35 +92,33 @@ function saveAiStates() {
   }
 }
 
-function isAiGlobalEnabled() {
+export function isAiGlobalEnabled() {
   return aiStates.global === true;
 }
 
-// Aktif kalau global ON dan chat ini gak di-off-kan khusus
-function isAiEnabled(jid) {
+export function isAiEnabled(jid) {
   return aiStates.global === true && !aiStates.off[jid];
 }
 
-// Per-chat: false = matikan chat ini saja, true = hapus pengecualian (ikut global)
-function setAiEnabled(jid, enabled) {
+export function setAiEnabled(jid, enabled) {
   if (enabled) delete aiStates.off[jid];
   else aiStates.off[jid] = true;
   saveAiStates();
 }
 
-function setAiGlobal(enabled) {
+export function setAiGlobal(enabled) {
   aiStates.global = enabled;
   saveAiStates();
 }
 
-function countAiChatOff() {
+export function countAiChatOff() {
   return Object.keys(aiStates.off).length;
 }
 
 // ============================================================
 // LOAD MEMORY (per-JID conversation history)
 // ============================================================
-let aiMemory = {}; // { [jid]: [ { role, content }, ... ] }
+let aiMemory = {};
 
 try {
   if (fs.existsSync(AI_MEMORY_FILE)) {
@@ -134,15 +134,14 @@ function saveAiMemory() {
   }
 }
 
-function getHistory(jid) {
+export function getHistory(jid) {
   return aiMemory[jid] || [];
 }
 
-function addToHistory(jid, role, content) {
+export function addToHistory(jid, role, content) {
   if (!aiMemory[jid]) aiMemory[jid] = [];
   aiMemory[jid].push({ role, content });
 
-  // Trim kalau kebanyakan
   if (aiMemory[jid].length > MAX_MEMORY) {
     aiMemory[jid] = aiMemory[jid].slice(-MAX_MEMORY);
   }
@@ -150,13 +149,12 @@ function addToHistory(jid, role, content) {
   saveAiMemory();
 }
 
-function clearHistory(jid) {
+export function clearHistory(jid) {
   delete aiMemory[jid];
   saveAiMemory();
 }
 
-// Hapus riwayat semua chat, return jumlah chat yang dihapus
-function clearAllHistory() {
+export function clearAllHistory() {
   const count = Object.keys(aiMemory).length;
   aiMemory = {};
   saveAiMemory();
@@ -168,28 +166,23 @@ function clearAllHistory() {
 // ============================================================
 function buildMessages(jid, userContent) {
   const messages = [];
-
-  // System prompt
   const sysPrompt = aiConfig.systemPrompt || DEFAULT_SYSTEM_PROMPT;
   messages.push({ role: 'system', content: sysPrompt });
 
-  // History
   const history = getHistory(jid);
   for (const entry of history) {
     messages.push({ role: entry.role, content: entry.content });
   }
 
-  // Current message (string atau multi-modal)
   messages.push({ role: 'user', content: userContent });
-
   return messages;
 }
 
 // ============================================================
 // EXTRACT TEXT FROM DOCUMENT
 // ============================================================
-const MAX_DOC_READ_CHARS = 100_000;   // batas gabungan teks dokumen/ZIP yang dikirim ke AI
-const MAX_FILE_READ_CHARS = 50_000;   // batas per file di dalam ZIP
+const MAX_DOC_READ_CHARS = 100_000;
+const MAX_FILE_READ_CHARS = 50_000;
 const TEXT_EXTENSIONS = [
   '.txt', '.js', '.ts', '.jsx', '.tsx', '.json', '.html', '.css',
   '.py', '.java', '.c', '.cpp', '.cs', '.php', '.go', '.rs',
@@ -202,13 +195,10 @@ const TEXT_EXTENSIONS = [
 
 function isTextExt(name) {
   const lower = name.toLowerCase();
-  return TEXT_EXTENSIONS.some(ext => lower.endsWith(ext));
+  return TEXT_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
 
-// Ekstrak ZIP (rekursif, nested, in-memory) → gabung isi file teks.
-// Skip binary, ZIP corrupt dilempar error.
 function extractZipText(buffer, prefix = '') {
-  const AdmZip = require('adm-zip');
   let zip;
   try {
     zip = new AdmZip(buffer);
@@ -225,7 +215,6 @@ function extractZipText(buffer, prefix = '') {
     const lower = entry.entryName.toLowerCase();
 
     if (lower.endsWith('.zip')) {
-      // nested ZIP → rekursif
       try {
         const nested = extractZipText(entry.getData(), entryName + '/');
         if (nested) parts.push(nested);
@@ -233,7 +222,7 @@ function extractZipText(buffer, prefix = '') {
       continue;
     }
 
-    if (!isTextExt(entry.entryName)) continue; // skip binary
+    if (!isTextExt(entry.entryName)) continue;
 
     let text;
     try {
@@ -249,7 +238,7 @@ function extractZipText(buffer, prefix = '') {
   return parts.join('\n\n');
 }
 
-async function extractDocumentText(buffer, fileName) {
+export async function extractDocumentText(buffer, fileName) {
   const name = fileName.toLowerCase();
 
   if (isTextExt(name)) {
@@ -257,24 +246,29 @@ async function extractDocumentText(buffer, fileName) {
   }
 
   if (name.endsWith('.pdf')) {
+    let parser = null;
     try {
-      const pdf = require('pdf-parse');
-      const data = await pdf(buffer);
-      return data.text;
+      parser = new PDFParse({ data: buffer });
+      const data = await parser.getText();
+      return data?.text || '';
     } catch (e) {
       return `[Gagal baca PDF: ${e.message}]`;
+    } finally {
+      if (parser) {
+        try { await parser.destroy(); } catch (_) {}
+      }
     }
   }
 
   if (name.endsWith('.zip')) {
     const combined = extractZipText(buffer);
-    if (!combined) return null; // tidak ada file teks di dalam
+    if (!combined) return null;
     return combined.length > MAX_DOC_READ_CHARS
       ? combined.slice(0, MAX_DOC_READ_CHARS) + '\n\n[...dipotong karena terlalu panjang]'
       : combined;
   }
 
-  return null; // format tidak didukung
+  return null;
 }
 
 // ============================================================
@@ -285,7 +279,6 @@ async function callAI(messages) {
     throw new Error('AI belum dikonfigurasi. Gunakan perintah setai.');
   }
 
-  // Pastikan baseUrl tidak ada trailing slash
   const baseUrl = aiConfig.baseUrl.replace(/\/+$/, '');
 
   const response = await axios.post(
@@ -299,7 +292,7 @@ async function callAI(messages) {
         Authorization: `Bearer ${aiConfig.apiKey}`,
         'Content-Type': 'application/json',
       },
-      timeout: 120_000, // 2 menit timeout
+      timeout: 120_000,
     }
   );
 
@@ -314,32 +307,30 @@ async function callAI(messages) {
 }
 
 // ============================================================
-// CLEAN ANSWER (markdown)
+// CLEAN ANSWER (hanya ubah **bold** di luar code block)
 // ============================================================
-function cleanAnswer(text) {
-  // OpenAI-style **bold** → WhatsApp-style *bold*
-  return text.replace(/\*\*/g, '*');
+function cleanAnswerOutsideCode(text) {
+  const parts = String(text || '').split(/(```[\s\S]*?```)/g);
+  return parts
+    .map((part, idx) => (idx % 2 === 1 ? part : part.replace(/\*\*/g, '*')))
+    .join('');
 }
 
 // ============================================================
 // PARSE GENERATED FILES (kontrak ```file:<nama> dan ```zip:<nama>)
 // ============================================================
-// Catatan: tidak ada limit jumlah/ukuran file output — mengikuti kemampuan model.
-// Parser hanya menangkap blok ``` yang tertutup lengkap, jadi respons yang
-// terpotong di tengah file tidak menghasilkan file setengah jadi.
 function sanitizeFileName(name) {
-  // buang path traversal & karakter aneh, sisakan nama aman
   let clean = String(name || '')
     .replace(/\\/g, '/')
     .split('/')
-    .filter(seg => seg && seg !== '.' && seg !== '..')
+    .filter((seg) => seg && seg !== '.' && seg !== '..')
     .join('/');
   clean = clean.replace(/[^\w.\-\/ ]/g, '_').trim();
   return clean || 'file.txt';
 }
 
 function sanitizeProjectName(name) {
-  let clean = String(name || '')
+  const clean = String(name || '')
     .replace(/\.zip$/i, '')
     .replace(/[^\w.\- ]/g, '_')
     .trim()
@@ -347,12 +338,10 @@ function sanitizeProjectName(name) {
   return clean || 'ai-project';
 }
 
-// Kembalikan { files: [{name, content}], zipName, textRemainder }
-function parseGeneratedFiles(rawText) {
+export function parseGeneratedFiles(rawText) {
   const files = [];
   let zipName = null;
 
-  // Deteksi penanda zip (boleh muncul di mana saja, biasanya di awal)
   const zipMatch = rawText.match(/```zip:([^\n`]+)```/);
   if (zipMatch) zipName = sanitizeProjectName(zipMatch[1]);
 
@@ -367,7 +356,6 @@ function parseGeneratedFiles(rawText) {
 
   if (!files.length) return { files: [], zipName: null, textRemainder: rawText };
 
-  // Sisa teks di luar blok file & penanda zip → dikirim sebagai pesan biasa
   const remainder = rawText
     .replace(/```zip:[^\n`]+```/g, '')
     .replace(/```file:[^\n`]+\n[\s\S]*?```/g, '')
@@ -377,10 +365,7 @@ function parseGeneratedFiles(rawText) {
   return { files, zipName, textRemainder: remainder };
 }
 
-// ============================================================
-// SEND GENERATED FILES (1 file langsung, >1 jadi ZIP)
-// ============================================================
-async function sendGeneratedFiles(sock, jid, files, zipName, quotedMsg) {
+export async function sendGeneratedFiles(sock, jid, files, zipName, quotedMsg) {
   if (!files.length) return;
 
   if (files.length === 1) {
@@ -394,7 +379,6 @@ async function sendGeneratedFiles(sock, jid, files, zipName, quotedMsg) {
     return;
   }
 
-  const AdmZip = require('adm-zip');
   const zip = new AdmZip();
   for (const f of files) zip.addFile(f.name, Buffer.from(f.content, 'utf8'));
   const outName = (zipName || 'ai-project') + '.zip';
@@ -407,26 +391,31 @@ async function sendGeneratedFiles(sock, jid, files, zipName, quotedMsg) {
   });
 }
 
+// Kirim jawaban AI: pakai AI Rich Response kalau ada code block / tabel,
+// kalau teks polos langsung kirim teks WA biasa (split otomatis jika >4000 char).
+async function sendAiFormattedReply(sock, jid, rawText, quotedMsg) {
+  const cleaned = cleanAnswerOutsideCode(rawText);
+  const sentAsRich = await sendRichMarkdown(sock, jid, cleaned, {
+    disclaimerText: aiConfig.model ? `AI · ${aiConfig.model}` : 'AI Assistant',
+    quoted: quotedMsg,
+  });
+  if (!sentAsRich) {
+    await sendLongWhatsApp(sock, jid, cleaned, quotedMsg);
+  }
+}
+
 // ============================================================
-// DEBOUNCE / BATCH PESAN (anti spam-reply)
+// DEBOUNCE / BATCH PESAN
 // ============================================================
-// Pesan beruntun dalam satu chat dikumpulkan dulu, lalu dijawab AI sekali.
-// - Tiap pesan baru me-reset timer AI_DEBOUNCE_MS
-// - Paling lama nunggu AI_MAX_WAIT_MS sejak pesan pertama di batch
-// - Selama AI masih proses, pesan baru masuk antrean batch berikutnya
-//   (maks 1 request AI per chat dalam satu waktu)
 const AI_DEBOUNCE_MS = 4_000;
 const AI_MAX_WAIT_MS = 15_000;
 
-// jid -> { sock, parts: Promise<part|null>[], firstAt, lastAt, lastMsg, timer, processing }
 const aiBuffers = new Map();
 
 function isAiConfigured() {
   return !!(aiConfig.apiKey && aiConfig.model && aiConfig.baseUrl);
 }
 
-// Ubah satu pesan WA jadi "part": { text, image?: {mime, base64}, summary }
-// Return null kalau gagal / tidak didukung (peringatan sudah dikirim ke user).
 async function extractAiPart(sock, msg) {
   const jid = msg.key.remoteJid;
   const textContent =
@@ -436,7 +425,6 @@ async function extractAiPart(sock, msg) {
   const imageMsg = msg.message?.imageMessage || null;
   const docMsg   = msg.message?.documentMessage || null;
 
-  // === FOTO ===
   if (imageMsg) {
     try {
       const buffer = await downloadMediaMessage(msg, 'buffer', {}, {
@@ -451,12 +439,11 @@ async function extractAiPart(sock, msg) {
       };
     } catch (e) {
       log.err(`AI foto download error: ${e.message}`);
-      await safeSend(sock, jid, { text: '❌ Gagal membaca foto.', quoted: msg });
+      await safeSend(sock, jid, { text: 'Gagal membaca foto.', quoted: msg });
       return null;
     }
   }
 
-  // === DOKUMEN ===
   if (docMsg) {
     try {
       const buffer = await downloadMediaMessage(msg, 'buffer', {}, {
@@ -466,9 +453,8 @@ async function extractAiPart(sock, msg) {
       const fileName = docMsg.fileName || 'unknown';
       const caption = docMsg.caption || '';
 
-      // Dokumen yang sebenarnya gambar (kirim HD)
       const imgExts = ['.jpg', '.jpeg', '.png', '.webp', '.gif'];
-      if (imgExts.some(ext => fileName.toLowerCase().endsWith(ext))) {
+      if (imgExts.some((ext) => fileName.toLowerCase().endsWith(ext))) {
         return {
           text: caption,
           image: { mime: docMsg.mimetype || 'image/jpeg', base64: buffer.toString('base64') },
@@ -479,7 +465,7 @@ async function extractAiPart(sock, msg) {
       const extractedText = await extractDocumentText(buffer, fileName);
       if (extractedText === null) {
         await safeSend(sock, jid, {
-          text: `⚠️ Format file *${fileName}* belum didukung.\nYang didukung: TXT, PDF, ZIP (file teks), JS, PY, JSON, HTML, CSS, dan file kode/teks lainnya.`,
+          text: `Format file *${fileName}* belum didukung.\nFormat yang didukung: TXT, PDF, ZIP (file teks), JS, PY, JSON, HTML, CSS, dan file kode/teks lainnya.`,
           quoted: msg,
         });
         return null;
@@ -495,20 +481,18 @@ async function extractAiPart(sock, msg) {
       };
     } catch (e) {
       log.err(`AI doc download error: ${e.message}`);
-      await safeSend(sock, jid, { text: '❌ Gagal membaca dokumen.', quoted: msg });
+      await safeSend(sock, jid, { text: 'Gagal membaca dokumen.', quoted: msg });
       return null;
     }
   }
 
-  // === TEKS BIASA ===
   if (textContent) return { text: textContent, summary: textContent };
   return null;
 }
 
-// Gabungkan beberapa part jadi satu konten user (string atau multi-modal)
 function combineParts(parts) {
-  const texts = parts.map(pt => pt.text).filter(t => t && t.trim());
-  const images = parts.filter(pt => pt.image).map(pt => pt.image);
+  const texts = parts.map((pt) => pt.text).filter((t) => t && t.trim());
+  const images = parts.filter((pt) => pt.image).map((pt) => pt.image);
 
   let text = texts.join('\n');
   if (!text && images.length) {
@@ -518,7 +502,7 @@ function combineParts(parts) {
   const content = images.length
     ? [
         { type: 'text', text },
-        ...images.map(img => ({
+        ...images.map((img) => ({
           type: 'image_url',
           image_url: { url: `data:${img.mime};base64,${img.base64}` },
         })),
@@ -527,46 +511,42 @@ function combineParts(parts) {
 
   return {
     content,
-    summary: parts.map(pt => pt.summary).join('\n'),
+    summary: parts.map((pt) => pt.summary).join('\n'),
     hasMedia: images.length > 0,
   };
 }
 
 function getAiErrorMessage(err) {
-  if (err.response?.status === 401) return '❌ API key tidak valid. Cek ulang dengan perintah setai.';
-  if (err.response?.status === 429) return '⚠️ Rate limit tercapai. Coba lagi nanti.';
-  if (err.response?.status === 404) return '❌ Model tidak ditemukan. Cek ulang nama model.';
-  if (err.code === 'ECONNABORTED') return '⏱️ AI timeout (>2 menit). Coba pertanyaan lebih pendek.';
-  return '❌ AI error: ' + (err.message || 'Unknown error');
+  if (err.response?.status === 401) return 'API key tidak valid. Periksa kembali lewat perintah setai.';
+  if (err.response?.status === 429) return 'Rate limit tercapai. Silakan coba lagi beberapa saat.';
+  if (err.response?.status === 404) return 'Model tidak ditemukan. Periksa kembali nama model.';
+  if (err.code === 'ECONNABORTED') return 'Permintaan AI timeout (>2 menit). Coba pertanyaan lebih ringkas.';
+  return 'AI error: ' + (err.message || 'Unknown error');
 }
 
-// Kirim satu batch ke AI dan balas (reply ke pesan terakhir di batch)
 async function processAiBatch(sock, jid, parts, quotedMsg) {
   try {
     const { content, summary, hasMedia } = combineParts(parts);
 
-    // Indikator "mengetik..." baru muncul saat AI benar-benar memproses
     await sock.presenceSubscribe(jid);
     await sock.sendPresenceUpdate('composing', jid);
 
-    // Satu batch = satu giliran user di memory
     addToHistory(jid, 'user', summary || '[media]');
 
     const messages = buildMessages(jid, content);
     const rawAnswer = await callAI(messages);
-    const answer = cleanAnswer(rawAnswer);
 
-    addToHistory(jid, 'assistant', answer);
+    addToHistory(jid, 'assistant', rawAnswer);
 
-    const gen = parseGeneratedFiles(answer);
+    const gen = parseGeneratedFiles(rawAnswer);
     if (gen.files.length) {
       if (gen.textRemainder) {
-        await sendLongWhatsApp(sock, jid, gen.textRemainder, quotedMsg);
+        await sendAiFormattedReply(sock, jid, gen.textRemainder, quotedMsg);
       }
       await sendGeneratedFiles(sock, jid, gen.files, gen.zipName, quotedMsg);
       log.ok(`📦 AI generated ${gen.files.length} file(s) for ${jid}${gen.zipName ? ' as ' + gen.zipName + '.zip' : ''}`);
     } else {
-      await sendLongWhatsApp(sock, jid, answer, quotedMsg);
+      await sendAiFormattedReply(sock, jid, rawAnswer, quotedMsg);
     }
 
     await sock.sendPresenceUpdate('available', jid);
@@ -580,12 +560,12 @@ async function processAiBatch(sock, jid, parts, quotedMsg) {
 
 function scheduleAiFlush(jid) {
   const buf = aiBuffers.get(jid);
-  if (!buf || buf.processing) return; // nanti dijadwalkan ulang setelah proses selesai
+  if (!buf || buf.processing) return;
 
   if (buf.timer) clearTimeout(buf.timer);
   const due = Math.min(buf.lastAt + AI_DEBOUNCE_MS, buf.firstAt + AI_MAX_WAIT_MS);
   buf.timer = setTimeout(() => {
-    flushAiBuffer(jid).catch(e => log.err(`AI flush error: ${e.message}`));
+    flushAiBuffer(jid).catch((e) => log.err(`AI flush error: ${e.message}`));
   }, Math.max(0, due - Date.now()));
 }
 
@@ -595,16 +575,14 @@ async function flushAiBuffer(jid) {
 
   if (buf.timer) { clearTimeout(buf.timer); buf.timer = null; }
 
-  // Ambil batch sekarang; pesan yang masuk selama proses → batch berikutnya
-  const pending  = buf.parts;
-  const quoted   = buf.lastMsg;
-  const sock     = buf.sock;
+  const pending = buf.parts;
+  const quoted  = buf.lastMsg;
+  const sock    = buf.sock;
   buf.parts = [];
   buf.processing = true;
 
   try {
     const parts = (await Promise.all(pending)).filter(Boolean);
-    // Cek ulang: bisa aja owner aioff / config dihapus selama nunggu
     if (!parts.length || !isAiEnabled(jid) || !isAiConfigured()) return;
     await processAiBatch(sock, jid, parts, quoted);
   } finally {
@@ -617,8 +595,7 @@ async function flushAiBuffer(jid) {
 // ============================================================
 // HANDLE AI MESSAGE (dipanggil dari handler.js)
 // ============================================================
-// Return true kalau pesan diambil alih AI (masuk buffer), false kalau bukan urusan AI.
-async function handleAiMessage(sock, msg) {
+export async function handleAiMessage(sock, msg) {
   const jid = msg.key?.remoteJid;
   if (!jid || !isPrivateJid(jid)) return false;
   if (!isAiEnabled(jid)) return false;
@@ -642,10 +619,9 @@ async function handleAiMessage(sock, msg) {
   if (!buf.parts.length) buf.firstAt = now;
   buf.lastAt = now;
   buf.lastMsg = msg;
-  buf.sock = sock; // pakai socket terbaru (kalau habis reconnect)
+  buf.sock = sock;
 
-  // Download media langsung jalan di background; urutan tetap terjaga lewat array promise
-  buf.parts.push(extractAiPart(sock, msg).catch(e => {
+  buf.parts.push(extractAiPart(sock, msg).catch((e) => {
     log.err(`AI extract error: ${e.message}`);
     return null;
   }));
@@ -682,23 +658,16 @@ async function sendLongWhatsApp(sock, jid, text, quotedMsg) {
     }
 
     if (current.length + line.length + 1 > LIMIT) {
-      if (codeBlockOpen) {
-        current += '\n```';
-      }
+      if (codeBlockOpen) current += '\n```';
       chunks.push(current);
-      if (codeBlockOpen) {
-        current = '```' + codeLang + '\n' + line + '\n';
-      } else {
-        current = line + '\n';
-      }
+      if (codeBlockOpen) current = '```' + codeLang + '\n' + line + '\n';
+      else current = line + '\n';
     } else {
       current += line + '\n';
     }
   }
 
-  if (current.trim().length > 0) {
-    chunks.push(current);
-  }
+  if (current.trim().length > 0) chunks.push(current);
 
   for (let i = 0; i < chunks.length; i++) {
     const suffix = (i < chunks.length - 1) ? '\n\n_...bersambung_' : '';
@@ -707,7 +676,7 @@ async function sendLongWhatsApp(sock, jid, text, quotedMsg) {
       ...(i === 0 ? { quoted: quotedMsg } : {}),
     });
     if (i < chunks.length - 1) {
-      await new Promise(r => setTimeout(r, 500));
+      await new Promise((r) => setTimeout(r, 500));
     }
   }
 }
@@ -715,10 +684,10 @@ async function sendLongWhatsApp(sock, jid, text, quotedMsg) {
 // ============================================================
 // STATELESS AI ASK (untuk command .ask di grup atau private)
 // ============================================================
-async function askStatelessAI(sock, jid, promptText, replyTargetMsg, image = null) {
+export async function askStatelessAI(sock, jid, promptText, replyTargetMsg, image = null) {
   if (!aiConfig.apiKey || !aiConfig.model || !aiConfig.baseUrl) {
     await safeSend(sock, jid, {
-      text: '❌ AI belum dikonfigurasi (API key / model / base URL belum diisi). Hubungi owner.',
+      text: 'AI belum dikonfigurasi (API key, model, atau base URL masih kosong). Hubungi owner.',
       quoted: replyTargetMsg,
     });
     return;
@@ -741,57 +710,21 @@ async function askStatelessAI(sock, jid, promptText, replyTargetMsg, image = nul
     ];
 
     const rawAnswer = await callAI(messages);
-    const answer = cleanAnswer(rawAnswer);
 
-    const gen = parseGeneratedFiles(answer);
+    const gen = parseGeneratedFiles(rawAnswer);
     if (gen.files.length) {
       if (gen.textRemainder) {
-        await sendLongWhatsApp(sock, jid, gen.textRemainder, replyTargetMsg);
+        await sendAiFormattedReply(sock, jid, gen.textRemainder, replyTargetMsg);
       }
       await sendGeneratedFiles(sock, jid, gen.files, gen.zipName, replyTargetMsg);
       log.ok(`📦 AI ask generated ${gen.files.length} file(s) for ${jid}${gen.zipName ? ' as ' + gen.zipName + '.zip' : ''}`);
     } else {
-      await sendLongWhatsApp(sock, jid, answer, replyTargetMsg);
+      await sendAiFormattedReply(sock, jid, rawAnswer, replyTargetMsg);
     }
     await sock.sendPresenceUpdate('available', jid);
   } catch (err) {
     log.err(`AI askStatelessAI error: ${err.message}`);
     try { await sock.sendPresenceUpdate('available', jid); } catch (_) {}
-
-    let errorMsg = '❌ AI error: ' + (err.message || 'Unknown error');
-    if (err.response?.status === 401) {
-      errorMsg = '❌ API key tidak valid.';
-    } else if (err.response?.status === 429) {
-      errorMsg = '⚠️ Rate limit tercapai. Coba lagi nanti.';
-    } else if (err.response?.status === 404) {
-      errorMsg = '❌ Model tidak ditemukan.';
-    } else if (err.code === 'ECONNABORTED') {
-      errorMsg = '⏱️ AI timeout (>2 menit). Coba pertanyaan lebih pendek.';
-    }
-
-    await safeSend(sock, jid, { text: errorMsg, quoted: replyTargetMsg });
+    await safeSend(sock, jid, { text: getAiErrorMessage(err), quoted: replyTargetMsg });
   }
 }
-
-// ============================================================
-// EXPORTS
-// ============================================================
-module.exports = {
-  aiConfig,
-  saveAiConfig,
-  isAiEnabled,
-  setAiEnabled,
-  isAiGlobalEnabled,
-  setAiGlobal,
-  countAiChatOff,
-  getHistory,
-  addToHistory,
-  clearHistory,
-  clearAllHistory,
-  handleAiMessage,
-  askStatelessAI,
-  extractDocumentText,
-  parseGeneratedFiles,
-  sendGeneratedFiles,
-  DEFAULT_SYSTEM_PROMPT,
-};

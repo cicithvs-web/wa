@@ -1,7 +1,9 @@
-'use strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const fs   = require('fs');
-const path = require('path');
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 const PREFIX_FILE = path.join(__dirname, '..', 'prefix.json');
 let currentPrefix = '.';
@@ -16,11 +18,11 @@ try {
   }
 } catch (_) {}
 
-function getPrefix() {
+export function getPrefix() {
   return currentPrefix;
 }
 
-function setPrefix(newPrefix) {
+export function setPrefix(newPrefix) {
   if (!newPrefix || typeof newPrefix !== 'string') {
     throw new Error('Prefix harus berupa teks');
   }
@@ -30,5 +32,3 @@ function setPrefix(newPrefix) {
   currentPrefix = newPrefix;
   fs.writeFileSync(PREFIX_FILE, JSON.stringify({ prefix: newPrefix }), 'utf8');
 }
-
-module.exports = { getPrefix, setPrefix };

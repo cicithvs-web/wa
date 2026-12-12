@@ -1,13 +1,15 @@
-'use strict';
+import pino from 'pino';
+import chalk from 'chalk';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const pino  = require('pino');
-const chalk = require('chalk');
-const fs    = require('fs');
-const path  = require('path');
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 //----------CONFIG----------
-const CONFIG = {
-  VERSION            : '4.0.0',
+export const CONFIG = {
+  VERSION            : '5.0.0',
   AUTH_FOLDER        : './auth_info',
   RECONNECT_DELAY_MS : 5000,
   MAX_RECONNECT      : 10,
@@ -18,13 +20,19 @@ const CONFIG = {
   DOWNLOAD_TMP_DIR   : './download_tmp',
   AUTO_DOWNLOAD_LINKS: true,
   WEB_PORT           : process.env.PORT || 3000, // port buat endpoint /qr
+
+  // Fitur UI Baileys v7 (semua punya fallback otomatis ke teks/media biasa)
+  UI_INTERACTIVE     : true, // dropdown menu & tombol quick_reply
+  UI_AI_RICH         : true, // AI Rich Response (code block + tabel responsif)
+  UI_ALBUM           : true, // gabung multi foto/video downloader jadi 1 album grid
+  UI_WELCOME_CARD    : true, // kartu welcome/goodbye dengan avatar grup/member
 };
 
 //----------DOWNLOADER PATHS----------
-const ROOT_DIR    = path.join(__dirname, '..');
-const YTDLP_BIN  = path.join(ROOT_DIR, 'bin', 'yt-dlp');
-const COOKIES_DIR = path.join(ROOT_DIR, 'cookies');
-const COOKIES_MAP = {
+export const ROOT_DIR    = path.join(__dirname, '..');
+export const YTDLP_BIN   = path.join(ROOT_DIR, 'bin', 'yt-dlp');
+export const COOKIES_DIR = path.join(ROOT_DIR, 'cookies');
+export const COOKIES_MAP = {
   'instagram.com': 'instagram.txt',
   'facebook.com' : 'facebook.txt',
   'fb.watch'     : 'facebook.txt',
@@ -33,18 +41,16 @@ const COOKIES_MAP = {
   'youtube.com'  : 'youtube.txt',
   'youtu.be'     : 'youtube.txt',
 };
-const URL_REGEX = /https?:\/\/\S+/;
-const DL_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
+export const URL_REGEX = /https?:\/\/\S+/;
+export const DL_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
 
 //----------OWNER-ONLY COMMANDS----------
 // Gampang diubah: tambah/hapus nama command (lowercase, tanpa prefix) biar fromMe-only.
-// Kalau mau buka akses umum, hapus aja dari list ini. Kalau mau kunci command lain, tambahin.
-// Misal mau kunci 'dl' juga → tambahin 'dl' ke list.
-const OWNER_ONLY_COMMANDS = new Set([
+export const OWNER_ONLY_COMMANDS = new Set([
   // downloader toggle
   'dloff', 'dlon', 'dlstatus',
-  // tag all (invisible)
-  'tag', 'tagon', 'tagoff', 'hidetag',
+  // tag all (invisible & native @all)
+  'tag', 'tagon', 'tagoff', 'hidetag', 'tagall',
   // reminders
   'reminder', 'reminders', 'delremind',
   // welcome/goodbye
@@ -55,6 +61,14 @@ const OWNER_ONLY_COMMANDS = new Set([
   'set', 'del', 'listauto',
   // ai — semua setting AI hanya owner
   'ai', 'aion', 'aioff', 'setai', 'aisystem', 'newchat',
+  // ui mode & diagnostic
+  'uimode', 'testui',
+  // anti-hapus pesan
+  'antidelete', 'antidel',
+  // afk & personal notes
+  'afk', 'note', 'notes', 'delnote',
+  // menfess control (owner)
+  'mfstatus', 'mfon', 'mfoff',
 ]);
 
 //----------INIT DIRS----------
@@ -64,9 +78,9 @@ if (!fs.existsSync(YTDLP_BIN)) {
 }
 
 //----------LOGGER----------
-const logger = pino({ level: 'silent' });
+export const logger = pino({ level: 'silent' });
 
-const log = {
+export const log = {
   info: (...a) => console.log(chalk.cyan('[INFO]'),   ...a),
   ok  : (...a) => console.log(chalk.green('[OK]'),    ...a),
   warn: (...a) => console.log(chalk.yellow('[WARN]'), ...a),
@@ -75,7 +89,7 @@ const log = {
 };
 
 //----------STATS----------
-const stats = {
+export const stats = {
   image: 0, video: 0, audio: 0, sticker: 0, failed: 0, download: 0,
   startedAt: Date.now(),
   inc(type) {
@@ -96,12 +110,5 @@ const stats = {
 };
 
 //----------JID HELPERS----------
-function isGroupJid(jid = '') { return jid.endsWith('@g.us'); }
-function isPrivateJid(jid = '') { return jid.endsWith('@s.whatsapp.net') || jid.endsWith('@lid'); }
-
-module.exports = {
-  CONFIG, YTDLP_BIN, COOKIES_DIR, COOKIES_MAP, URL_REGEX, DL_UA,
-  OWNER_ONLY_COMMANDS,
-  logger, log, stats,
-  isGroupJid, isPrivateJid,
-};
+export function isGroupJid(jid = '') { return jid.endsWith('@g.us'); }
+export function isPrivateJid(jid = '') { return jid.endsWith('@s.whatsapp.net') || jid.endsWith('@lid'); }

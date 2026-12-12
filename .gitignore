@@ -1,7 +1,13 @@
 node_modules/
 auth_info/
+bin/
+tmp/
+download_tmp/
+ar_photos/
+reminder_media/
 *.json
 !package.json
+!package-lock.json
 !download-ytdlp.js
 .env
 
